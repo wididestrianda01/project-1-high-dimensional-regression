@@ -1,0 +1,330 @@
+---
+title: "High-Dimensional Regression on Riboflavin Production Data"
+subtitle: "PCR, PLS, Ridge, Lasso, and Post-Selection Inference"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    toc_float: true
+    theme: flatly
+    highlight: tango
+    df_print: paged
+  pdf_document:
+    toc: true
+    toc_depth: 3
+date: "`r Sys.Date()`"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.width = 10, fig.height = 5)
+```
+
+## Overview
+
+This analysis tackles the **high-dimensional regression** problem of predicting riboflavin (Vitamin B2)
+production rates in *Bacillus subtilis* from genome-wide gene expression data.
+
+- **Dataset:** `riboflavin` from the `hdi` R package — 71 bacterial samples, 4088 gene-expression predictors.
+- **Challenge:** Classic OLS is infeasible when p ≫ n (rank-deficient design matrix, severe multicollinearity).
+
+The project is structured around three complementary strategies:
+
+| Goal | Method | Purpose |
+|------|--------|---------|
+| 1 | PCR / PLS | Dimension reduction |
+| 2 | Ridge / Lasso | Regularisation & variable selection |
+| 3 | Multi-Split Inference | Valid post-selection p-values |
+
+---
+
+## Setup
+
+```{r libraries}
+# Install missing packages on first run
+if (!require(hdi))    install.packages("hdi")
+if (!require(glmnet)) install.packages("glmnet")
+if (!require(pls))    install.packages("pls")
+
+library(hdi)
+library(glmnet)
+library(pls)
+```
+
+```{r load-data}
+# Load the riboflavin dataset from the hdi package
+data("riboflavin")
+
+# Define predictors (X) and response (Y)
+# Response: log-riboflavin production rate (column 1)
+# Predictors: log-expression levels of 4088 genes (columns 2–4089)
+y <- riboflavin[, 1]
+x <- as.matrix(riboflavin[, -1])   # glmnet requires a matrix
+
+# Train/Test split — 75% training, 25% test
+set.seed(1)
+train <- sample(seq_len(nrow(x)), nrow(x) * 0.75)
+test  <- (-train)
+
+x.train <- x[train, ];  y.train <- y[train]
+x.test  <- x[test,  ];  y.test  <- y[test]
+
+cat("Training set:", dim(x.train), "\n")
+cat("Test set    :", dim(x.test),  "\n")
+```
+
+---
+
+## Goal 1 — Dimension Reduction (PCR & PLS)
+
+### Rationale for 10-Fold CV
+
+With only n = 53 training observations, Leave-One-Out CV (LOOCV) is computationally feasible but
+produces high-variance error estimates because each fold differs only by a single point. Five-fold CV
+reduces variance further but introduces more bias. **10-fold CV** strikes the best bias-variance
+balance for this dataset size and is used throughout.
+
+```{r pcr-pls-tuning}
+# ── Part 1: Tune on Training Set ──────────────────────────────────────────────
+set.seed(2)
+n_fold <- 10
+pcr.fit <- pcr( y.train ~ x.train, scale = TRUE, validation = "CV", segments = n_fold)
+pls.fit <- plsr(y.train ~ x.train, scale = TRUE, validation = "CV", segments = n_fold)
+
+# Extract CV error (MSEP) and find optimal number of components M
+pcr_cv_msep <- MSEP(pcr.fit, estimate = "CV")$val[1, 1, ]
+pls_cv_msep <- MSEP(pls.fit, estimate = "CV")$val[1, 1, ]
+
+opt_pcr <- which.min(pcr_cv_msep) - 1   # index 1 = intercept (0 components)
+opt_pls <- which.min(pls_cv_msep) - 1
+
+min_pcr_cv_mse <- min(pcr_cv_msep)
+min_pls_cv_mse <- min(pls_cv_msep)
+```
+
+```{r pcr-pls-plots, fig.cap="Cross-validated MSE vs. number of components for PCR (left) and PLS (right). Red dashed line marks the optimal M."}
+# ── Part 2: Visualise Tuning ──────────────────────────────────────────────────
+par(mfrow = c(1, 2))
+
+validationplot(pcr.fit, val.type = "MSEP", type = "b", pch = 20,
+               main = paste("PCR Tuning (Train)\nOptimal M =", opt_pcr))
+axis(1, at = opt_pcr, labels = opt_pcr, col.axis = "red", col = "red", font = 2)
+abline(v = opt_pcr, col = "red", lty = 2)
+
+validationplot(pls.fit, val.type = "MSEP", type = "b", pch = 20,
+               main = paste("PLS Tuning (Train)\nOptimal M =", opt_pls))
+axis(1, at = opt_pls, labels = opt_pls, col.axis = "red", col = "red", font = 2)
+abline(v = opt_pls, col = "red", lty = 2)
+
+par(mfrow = c(1, 1))
+```
+
+```{r pcr-pls-test}
+# ── Part 3: Evaluate on Test Set ─────────────────────────────────────────────
+pcr.pred <- predict(pcr.fit, x.test, ncomp = opt_pcr)
+pls.pred <- predict(pls.fit, x.test, ncomp = opt_pls)
+
+mse_pcr_test <- mean((pcr.pred - y.test)^2)
+mse_pls_test <- mean((pls.pred - y.test)^2)
+
+cat("====================================================\n")
+cat(" GOAL 1 RESULTS: DIMENSION REDUCTION               \n")
+cat("====================================================\n")
+cat(sprintf("PCR  — Optimal M: %d | Train CV MSE: %.4f | Test MSE: %.4f\n",
+            opt_pcr, min_pcr_cv_mse, mse_pcr_test))
+cat(sprintf("PLS  — Optimal M: %d | Train CV MSE: %.4f | Test MSE: %.4f\n",
+            opt_pls, min_pls_cv_mse, mse_pls_test))
+cat("====================================================\n")
+```
+
+### K-Fold Stability Analysis (PCR Benchmark)
+
+```{r kfold-stability}
+k_values <- c(5, 10, nrow(x.train))   # 5-fold, 10-fold, LOOCV
+k_names  <- c("K=5", "K=10", "LOOCV (N)")
+
+results_matrix <- matrix(NA, nrow = 3, ncol = 3,
+                         dimnames = list(k_names,
+                                         c("Optimal M", "CV MSE (Train)", "Test MSE")))
+
+for (i in seq_along(k_values)) {
+  set.seed(1)
+  fit.k  <- pcr(y.train ~ x.train, scale = TRUE, validation = "CV",
+                segments = k_values[i])
+  cv_mse <- MSEP(fit.k, estimate = "CV")$val[1, 1, ]
+  opt_m  <- which.min(cv_mse) - 1
+  pred.k <- predict(fit.k, x.test, ncomp = opt_m)
+
+  results_matrix[i, ] <- c(opt_m, min(cv_mse), mean((pred.k - y.test)^2))
+}
+
+cat("K-Fold Stability (PCR Benchmark)\n")
+print(results_matrix)
+```
+
+---
+
+## Goal 2 — Regularisation (Ridge & Lasso)
+
+```{r ridge-lasso-tuning}
+# Lambda search grid: 10^10 down to 10^-2
+grid <- 10^seq(10, -2, length = 100)
+
+# ── Ridge (alpha = 0) ────────────────────────────────────────────────────────
+set.seed(1)
+cv.ridge      <- cv.glmnet(x.train, y.train, alpha = 0, lambda = grid,
+                            type.measure = "mse", nfolds = n_fold)
+bestlam.ridge <- cv.ridge$lambda.min
+min_cv_mse_ridge <- min(cv.ridge$cvm)
+
+# ── Lasso (alpha = 1) ────────────────────────────────────────────────────────
+set.seed(1)
+cv.lasso      <- cv.glmnet(x.train, y.train, alpha = 1, lambda = grid,
+                            type.measure = "mse", nfolds = n_fold)
+bestlam.lasso <- cv.lasso$lambda.min
+min_cv_mse_lasso <- min(cv.lasso$cvm)
+```
+
+```{r ridge-lasso-plots, fig.cap="(Top) CV MSE vs. log(λ) for Ridge and Lasso. (Bottom) Coefficient paths — Ridge shrinks toward zero; Lasso performs hard selection."}
+par(mfrow = c(2, 2))
+
+plot(cv.ridge,            main = "Ridge: CV MSE vs Log(λ)")
+abline(v = log(bestlam.ridge), col = "blue", lty = 2)
+
+plot(cv.lasso,            main = "Lasso: CV MSE vs Log(λ)")
+abline(v = log(bestlam.lasso), col = "blue", lty = 2)
+
+plot(cv.ridge$glmnet.fit, xvar = "lambda", label = TRUE,
+     main = "Ridge Trace (Coefficients)")
+abline(v = log(bestlam.ridge), col = "red", lty = 2, lwd = 2)
+
+plot(cv.lasso$glmnet.fit, xvar = "lambda", label = TRUE,
+     main = "Lasso Path (Coefficients)")
+abline(v = log(bestlam.lasso), col = "red", lty = 2, lwd = 2)
+
+par(mfrow = c(1, 1))
+```
+
+```{r ridge-lasso-test}
+# ── Test Set Evaluation ───────────────────────────────────────────────────────
+ridge.pred <- predict(cv.ridge, s = bestlam.ridge, newx = x.test)
+lasso.pred <- predict(cv.lasso, s = bestlam.lasso, newx = x.test)
+
+mse_ridge_test <- mean((ridge.pred - y.test)^2)
+mse_lasso_test <- mean((lasso.pred - y.test)^2)
+
+lasso_coefs     <- predict(cv.lasso, s = bestlam.lasso, type = "coefficients")
+num_active_genes <- sum(lasso_coefs != 0) - 1   # exclude intercept
+
+cat("====================================================\n")
+cat(" GOAL 2 RESULTS: REGULARISATION                    \n")
+cat("====================================================\n")
+cat(sprintf("Ridge — λ*: %.4f | Train CV MSE: %.4f | Test MSE: %.4f\n",
+            bestlam.ridge, min_cv_mse_ridge, mse_ridge_test))
+cat(sprintf("Lasso — λ*: %.4f | Train CV MSE: %.4f | Test MSE: %.4f | Active genes: %d\n",
+            bestlam.lasso, min_cv_mse_lasso, mse_lasso_test, num_active_genes))
+cat("====================================================\n")
+```
+
+---
+
+## Goal 3 — Post-Selection Inference (Multi-Split)
+
+Standard p-values on Lasso-selected variables are **invalid** — selecting and testing on the same data
+inflates false-positive rates. Multi-Split Inference (Dezeure et al., 2015) corrects this by:
+
+1. Randomly splitting observations: half for **selection** (Lasso), half for **inference** (OLS on selected vars).
+2. Repeating this B = 100 times to eliminate the "p-value lottery" caused by a single random split.
+3. Aggregating p-values across splits with a correction that controls the **Familywise Error Rate (FWER)**.
+
+```{r multi-split, cache=TRUE}
+# Uses the full dataset (x, y) — multi-split handles its own internal splitting
+cat("Running Multi-Split Inference (B = 100) — this takes ~20 seconds...\n")
+set.seed(1)
+fit.multi <- hdi(x, y, method = "multi.split", B = 100)
+
+# Extract corrected p-values
+pvals <- fit.multi$pval.corr
+
+# Identify genes significant at the 10% level
+sig.genes <- which(pvals <= 0.10)
+
+# Confidence intervals (90%) for significant genes, if any
+ci_output <- if (length(sig.genes) > 0) confint(fit.multi, parm = sig.genes, level = 0.90) else NULL
+```
+
+```{r multi-split-results}
+cat("====================================================\n")
+cat(" GOAL 3 RESULTS: POST-SELECTION INFERENCE          \n")
+cat("====================================================\n")
+cat("Method      : Multi-Split (B = 100)\n")
+cat("Genes tested:", length(pvals), "\n")
+cat("Significant (p ≤ 0.10):", length(sig.genes), "\n")
+cat("----------------------------------------------------\n")
+
+if (length(sig.genes) > 0) {
+  cat("Significant genes:\n")
+  print(names(sig.genes))
+  cat("\nCorrected p-values:\n")
+  print(pvals[sig.genes])
+  cat("\n90% Confidence Intervals:\n")
+  print(ci_output)
+} else {
+  cat("Result: No genes survive the FWER correction at the 10% level.\n\n")
+  cat("Interpretation:\n")
+  cat("  Multi-Split controls the Familywise Error Rate, which is extremely\n")
+  cat("  conservative in the p >> n regime. The absence of significant genes\n")
+  cat("  is consistent with a 'dense signal' hypothesis: the phenotype is\n")
+  cat("  influenced by many small-effect genes collectively, so no single\n")
+  cat("  gene dominates enough to survive the rigorous multiple-testing\n")
+  cat("  correction applied across all 4088 candidates.\n")
+}
+cat("====================================================\n")
+```
+
+---
+
+## Summary — Model Comparison
+
+```{r summary-table}
+summary_df <- data.frame(
+  Method          = c("PCR", "PLS", "Ridge", "Lasso"),
+  Optimal_Param   = c(paste("M =", opt_pcr), paste("M =", opt_pls),
+                      paste("λ =", round(bestlam.ridge, 4)),
+                      paste("λ =", round(bestlam.lasso, 4))),
+  Train_CV_MSE    = round(c(min_pcr_cv_mse, min_pls_cv_mse,
+                             min_cv_mse_ridge, min_cv_mse_lasso), 4),
+  Test_MSE        = round(c(mse_pcr_test, mse_pls_test,
+                             mse_ridge_test, mse_lasso_test), 4)
+)
+knitr::kable(summary_df, caption = "Comparison of all four predictive methods on the held-out test set.")
+```
+
+### Key Takeaways
+
+- **Prediction vs. Inference:** Goals 1 & 2 focus on minimising MSE — multicollinearity is manageable because
+  the correlation structure is consistent between train and test sets. Goal 3 targets *causal* identification,
+  where the same multicollinearity actively prevents isolating single-gene effects.
+
+- **PCR vs. PLS:** PLS generally requires fewer components than PCR because it incorporates response
+  information during component construction, making each component more predictively efficient.
+
+- **Ridge vs. Lasso:** Ridge retains all predictors (smooth shrinkage), while Lasso achieves sparsity by
+  setting some coefficients to exactly zero. The Lasso-selected genes may still not be individually
+  "significant" in the inferential sense — which is precisely what Goal 3 addresses.
+
+---
+
+## References
+
+1. James, G., Witten, D., Hastie, T., & Tibshirani, R. (2013). *An Introduction to Statistical Learning*. Springer.
+2. Dezeure, R., Bühlmann, P., Meier, L., & Meinshausen, N. (2015). High-dimensional inference: Confidence
+   intervals, p-values and R-Software `hdi`. *Statistical Science*, 30(4), 533–558.
+
+---
+
+## Session Info
+
+```{r session-info}
+sessionInfo()
+```
