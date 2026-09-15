@@ -57,7 +57,7 @@ Selecting variables with Lasso and then testing them with standard t-tests leads
 ## Repository Structure
 
 ```
-project-1-high-dimensional-regression/
+high-dimensional-regression/
 ├── analysis.Rmd      # Main analysis — renders to HTML or PDF
 └── README.md         # This file
 ```
